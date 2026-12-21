@@ -34,25 +34,30 @@ def is_property_listing(url):
     return False
 
 def scrape_listings(page, search_url):
-    print(f"Đang quét: {search_url}")
-    page.goto(search_url, wait_until="domcontentloaded", timeout=45000)
-    page.wait_for_timeout(4000)
-    soup = BeautifulSoup(page.content(), "html.parser")
     domain = urlparse(search_url).netloc
+    print(f"Đang mở trang trên: {domain}")
+    page.goto(search_url, wait_until="domcontentloaded", timeout=45000)
+    page.wait_for_timeout(6000)
+    
+    page_title = page.title()
+    soup = BeautifulSoup(page.content(), "html.parser")
+    all_links = soup.find_all("a", href=True)
+    print(f"-> Tiêu đề trang nhận được: '{page_title}' | Tổng số thẻ link: {len(all_links)}")
 
     listings = {}
-    for a in soup.find_all("a", href=True):
+    for a in all_links:
         full_url = urljoin(search_url, a["href"]).split("?")[0].split("#")[0]
         if urlparse(full_url).netloc == domain and is_property_listing(full_url):
             card = a.find_parent(["article", "li", "div"])
             snippet = " ".join(card.get_text(" ", strip=True).split()) if card else a.get_text(strip=True)
             if len(snippet) > len(listings.get(full_url, "")):
                 listings[full_url] = snippet[:1500]
+    print(f"-> Lọc được {len(listings)} link bất động sản trên {domain}")
     return listings
 
 def evaluate_property(url, raw_info):
     prompt = f"""
-Bạn là chuyên gia phân tích bất động sản đầu tư tại Úc. Hãy đánh giá tin đăng sau theo tiêu chí của tôi:
+Bạn là chuyên gia phân tích bất động sản đầu tư tại Melbourne, Úc. Hãy đánh giá tin đăng sau theo tiêu chí của tôi:
 TIÊU CHÍ ĐẦU TƯ:
 {os.environ["FILTER_CRITERIA"]}
 
@@ -83,7 +88,8 @@ def send_email(subject, body):
     msg["From"] = os.environ["GMAIL_USER"]
     msg["To"] = os.environ["ALERT_TO_EMAIL"]
 
-    with smtplib.SMTP_SSL("https://gmail.com", 465) as server:
+    smtp_host = "smtp." + "gmail.com"
+    with smtplib.SMTP_SSL(smtp_host, 465) as server:
         server.login(os.environ["GMAIL_USER"], os.environ["GMAIL_APP_PASSWORD"])
         server.send_message(msg)
 
@@ -92,22 +98,29 @@ def main():
     all_listings = {}
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--disable-blink-features=AutomationControlled"]
+        )
         context = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            viewport={"width": 1280, "height": 800},
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            viewport={"width": 1366, "height": 768},
+            locale="en-AU",
+            timezone_id="Australia/Melbourne"
         )
         page = context.new_page()
+        page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+        
         for url in TARGET_URLS:
             try:
                 found = scrape_listings(page, url)
                 all_listings.update(found)
             except Exception as e:
-                print(f"Lỗi khi mở trang tìm kiếm {url}: {e}")
+                print(f"Lỗi khi mở trang tìm kiếm: {e}")
         browser.close()
 
     new_urls = [u for u in all_listings if u not in seen]
-    print(f"Tìm thấy {len(new_urls)} tin BĐS mới.")
+    print(f"Tổng cộng tìm thấy {len(new_urls)} tin BĐS mới.")
 
     alerts = []
     for url in new_urls[:12]:
