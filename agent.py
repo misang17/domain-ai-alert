@@ -7,7 +7,7 @@ from bs4 import BeautifulSoup
 from openai import OpenAI
 from playwright.sync_api import sync_playwright
 
-TARGET_URLS = [u.strip() for u in os.environ["TARGET_URL"].split(",") if u.strip()]
+TARGET_URLS = [u.strip() for u in os.environ["TARGET_URL"].splitlines() if u.strip()]
 SEEN_FILE = "seen.json"
 
 client = OpenAI(
