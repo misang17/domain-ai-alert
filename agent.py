@@ -3,12 +3,11 @@ import os
 import smtplib
 from email.mime.text import MIMEText
 from urllib.parse import urljoin, urlparse
-import requests
 from bs4 import BeautifulSoup
 from openai import OpenAI
+from playwright.sync_api import sync_playwright
 
-TARGET_URL = os.environ["TARGET_URL"]
-ALLOWED_DOMAIN = urlparse(TARGET_URL).netloc
+TARGET_URLS = [u.strip() for u in os.environ["TARGET_URL"].split(",") if u.strip()]
 SEEN_FILE = "seen.json"
 
 client = OpenAI(
@@ -16,55 +15,58 @@ client = OpenAI(
     api_key=os.environ["GH_MODELS_TOKEN"],
 )
 
-
 def load_seen():
     if not os.path.exists(SEEN_FILE):
         return set()
     with open(SEEN_FILE, "r", encoding="utf-8") as f:
         return set(json.load(f))
 
-
 def save_seen(seen_set):
     with open(SEEN_FILE, "w", encoding="utf-8") as f:
         json.dump(sorted(list(seen_set)), f, ensure_ascii=False, indent=2)
 
+def is_property_listing(url):
+    u = url.lower()
+    if "domain.com.au" in u:
+        return "-" in u and any(char.isdigit() for char in u.split("-")[-1])
+    if "realestate.com.au" in u:
+        return "/property-" in u
+    return False
 
-def get_domain_links(url):
-    resp = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
-    resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "html.parser")
-    links = {}
+def scrape_listings(page, search_url):
+    print(f"Đang quét: {search_url}")
+    page.goto(search_url, wait_until="domcontentloaded", timeout=45000)
+    page.wait_for_timeout(4000)
+    soup = BeautifulSoup(page.content(), "html.parser")
+    domain = urlparse(search_url).netloc
+
+    listings = {}
     for a in soup.find_all("a", href=True):
-        full_url = urljoin(url, a["href"]).split("#")[0]
-        title = " ".join(a.get_text().split())
-        if urlparse(full_url).netloc == ALLOWED_DOMAIN and len(title) > 20:
-            links[full_url] = title
-    return links
+        full_url = urljoin(search_url, a["href"]).split("?")[0].split("#")[0]
+        if urlparse(full_url).netloc == domain and is_property_listing(full_url):
+            card = a.find_parent(["article", "li", "div"])
+            snippet = " ".join(card.get_text(" ", strip=True).split()) if card else a.get_text(strip=True)
+            if len(snippet) > len(listings.get(full_url, "")):
+                listings[full_url] = snippet[:1500]
+    return listings
 
-
-def extract_page_text(url):
-    resp = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
-    soup = BeautifulSoup(resp.text, "html.parser")
-    paragraphs = [p.get_text(" ", strip=True) for p in soup.find_all("p")]
-    return "\n".join(paragraphs)[:4000]
-
-
-def evaluate_with_ai(title, url, content):
+def evaluate_property(url, raw_info):
     prompt = f"""
-Bạn là AI lọc tin tự động. Hãy đánh giá bài viết sau theo tiêu chí của tôi.
-TIÊU CHÍ QUAN TRỌNG CẦN ALERT:
+Bạn là chuyên gia phân tích bất động sản đầu tư tại Úc. Hãy đánh giá tin đăng sau theo tiêu chí của tôi:
+TIÊU CHÍ ĐẦU TƯ:
 {os.environ["FILTER_CRITERIA"]}
 
-Tiêu đề: {title}
-URL: {url}
-Nội dung tóm tắt:
-{content}
+Link: {url}
+Thông tin thô từ trang web:
+{raw_info}
 
-Trả về DUY NHẤT một JSON hợp lệ theo định dạng:
+Trả về DUY NHẤT một JSON hợp lệ:
 {{
   "is_alert": true hoặc false,
-  "summary": "Tóm tắt 2-3 câu tiếng Việt nếu is_alert là true",
-  "reason": "Lý do ngắn gọn"
+  "address": "Địa chỉ căn nhà (nếu thấy)",
+  "price": "Giá rao bán (nếu thấy)",
+  "summary": "Tóm tắt 2-3 câu lý do căn này đáng đầu tư (số phòng, diện tích, điểm nổi bật)",
+  "reason": "Lý do chọn hoặc loại"
 }}
 """
     res = client.chat.completions.create(
@@ -74,7 +76,6 @@ Trả về DUY NHẤT một JSON hợp lệ theo định dạng:
         temperature=0.1,
     )
     return json.loads(res.choices[0].message.content)
-
 
 def send_email(subject, body):
     msg = MIMEText(body, "plain", "utf-8")
@@ -86,36 +87,51 @@ def send_email(subject, body):
         server.login(os.environ["GMAIL_USER"], os.environ["GMAIL_APP_PASSWORD"])
         server.send_message(msg)
 
-
 def main():
     seen = load_seen()
-    links = get_domain_links(TARGET_URL)
-    new_urls = [u for u in links if u not in seen]
+    all_listings = {}
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            viewport={"width": 1280, "height": 800},
+        )
+        page = context.new_page()
+        for url in TARGET_URLS:
+            try:
+                found = scrape_listings(page, url)
+                all_listings.update(found)
+            except Exception as e:
+                print(f"Lỗi khi mở trang tìm kiếm {url}: {e}")
+        browser.close()
+
+    new_urls = [u for u in all_listings if u not in seen]
+    print(f"Tìm thấy {len(new_urls)} tin BĐS mới.")
 
     alerts = []
-    for url in new_urls[:10]:
-        title = links[url]
+    for url in new_urls[:12]:
         try:
-            text = extract_page_text(url)
-            result = evaluate_with_ai(title, url, text)
+            result = evaluate_property(url, all_listings[url])
             if result.get("is_alert"):
                 alerts.append(
-                    f"- {title}\n  Link: {url}\n  Tóm tắt: {result.get('summary')}\n"
+                    f"🏠 {result.get('address', 'BĐS mới')} | Giá: {result.get('price', 'Liên hệ')}\n"
+                    f"🔗 Link: {url}\n"
+                    f"💡 Đánh giá: {result.get('summary')}\n"
                 )
         except Exception as e:
-            print(f"Lỗi khi xử lý {url}: {e}")
+            print(f"Lỗi AI khi đọc {url}: {e}")
         finally:
             seen.add(url)
 
     if alerts:
-        body = "Các thông tin mới khớp tiêu chí trên domain:\n\n" + "\n".join(alerts)
-        send_email(f"[AI Alert] {len(alerts)} tin mới từ {ALLOWED_DOMAIN}", body)
-        print(f"Đã gửi email gồm {len(alerts)} alert.")
+        body = "Các bất động sản mới phù hợp tiêu chí đầu tư của bạn:\n\n" + "\n".join(alerts)
+        send_email(f"[BĐS Alert] {len(alerts)} căn mới phù hợp tiêu chí", body)
+        print(f"Đã gửi email gồm {len(alerts)} căn.")
     else:
-        print("Không có tin mới đạt điều kiện.")
+        print("Không có căn mới nào đạt tiêu chí.")
 
     save_seen(seen)
-
 
 if __name__ == "__main__":
     main()
